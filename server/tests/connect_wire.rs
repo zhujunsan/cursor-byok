@@ -94,6 +94,45 @@ fn captured_kv_ack_hex_decodes_as_agent_client_message() {
     ));
 }
 
+#[test]
+fn bidi_append_decodes_both_hex_and_binary_agent_client_messages() {
+    let payload = hex::decode("1a0408011a00").unwrap();
+    let request_id = Some(ai::BidiRequestId {
+        request_id: "req-1".into(),
+    });
+
+    let from_hex = cursor::bidi::decode(&ai::BidiAppendRequest {
+        data: "1a0408011a00".into(),
+        request_id: request_id.clone(),
+        append_seqno: 7,
+        data_binary: Vec::new(),
+    })
+    .unwrap();
+    let from_binary = cursor::bidi::decode(&ai::BidiAppendRequest {
+        data: String::new(),
+        request_id: request_id.clone(),
+        append_seqno: 7,
+        data_binary: payload.clone(),
+    })
+    .unwrap();
+
+    assert_eq!(from_binary.request_id, "req-1");
+    assert_eq!(from_binary.seqno, 7);
+    assert_eq!(from_binary.message, from_hex.message);
+
+    let err = cursor::bidi::decode(&ai::BidiAppendRequest {
+        data: "1a0408011a00".into(),
+        request_id,
+        append_seqno: 7,
+        data_binary: payload,
+    })
+    .err()
+    .unwrap();
+    assert!(err
+        .to_string()
+        .contains("BidiAppend cannot set both data and data_binary"));
+}
+
 #[tokio::test]
 async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     let (_directory, store) = fixtures::temp_store().await;
