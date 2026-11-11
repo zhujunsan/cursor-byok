@@ -21,9 +21,7 @@ export type OpenAiChatCall = {
 };
 
 function record(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
 function text(value: unknown): string | null {
@@ -64,9 +62,7 @@ export function buildChatBody(call: OpenAiChatCall): Record<string, JsonValue> {
   }
   for (const message of call.request.messages) {
     if (message.role === "assistant") {
-      const reasoning = message.replayState?.providerKind === REPLAY_KIND
-        ? text(record(message.replayState.value)?.reasoning_content)
-        : null;
+      const reasoning = message.replayState?.providerKind === REPLAY_KIND ? text(record(message.replayState.value)?.reasoning_content) : null;
       // Chat Completions 拒绝空字符串的 assistant content;完全无可见
       // 内容的 assistant 消息不需要发送。
       if (!message.text && message.toolCalls.length === 0 && !reasoning) continue;
@@ -166,8 +162,11 @@ function updateTool(
 function eventError(value: Record<string, unknown>): string | null {
   const error = value.error;
   if (error === undefined || error === null) return null;
-  if (typeof error === "string") return error;
-  return text(record(error)?.message) ?? JSON.stringify(error);
+  if (typeof error === "string") return `error: ${error}`;
+  const detail = record(error);
+  const message = text(detail?.message) ?? JSON.stringify(error);
+  const status = detail?.status ?? detail?.code;
+  return typeof status === "number" && Number.isInteger(status) && status >= 400 && status < 600 ? `${status}: ${message}` : `error: ${message}`;
 }
 
 function usageEvent(value: unknown): ModelEvent {
@@ -244,7 +243,7 @@ export async function streamOpenAiChat(
       throw new Error("OpenAI Chat SSE returned invalid JSON");
     }
     const error = eventError(value);
-    if (error !== null) throw new Error(`OpenAI Chat error: ${error}`);
+    if (error !== null) throw new Error(`OpenAI Chat ${error}`);
     if (value.usage !== undefined && value.usage !== null) {
       finalUsage = usageEvent(value.usage);
     }

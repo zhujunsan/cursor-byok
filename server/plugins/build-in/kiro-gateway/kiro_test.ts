@@ -209,3 +209,18 @@ Deno.test("invoke reports a missing tray as a request error", async () => {
   );
   assert(result.status === "request-error" && result.message.includes("tray config not found"));
 });
+
+Deno.test("invoke preserves content-filter status and upstream explanation", async () => {
+  const events: ModelEvent[] = [];
+  const result = await gatewayProvider.invoke(
+    { model: { id: "claude-opus-5.5", displayName: "Claude Opus 5.5" }, resource: null, request: REQUEST },
+    { emit: (event) => events.push(event) },
+    context(TRAY_FILES, undefined, [
+      'data: {"error":{"type":"invalid_request_error","code":"content_filter","status":400,"message":"Kiro CONTENT_FILTERED (CYBER): Model declined this conversation."}}',
+      "data: [DONE]",
+    ]),
+  );
+  assert(result.status === "request-error");
+  assertEquals(result.message, "OpenAI Chat 400: Kiro CONTENT_FILTERED (CYBER): Model declined this conversation.");
+  assert(!events.some((event) => event.type === "done"));
+});

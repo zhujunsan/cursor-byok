@@ -319,6 +319,16 @@ pub async fn consume_model_cycle(
             usage,
         ));
     }
+    if text.trim().is_empty() && calls.is_empty() {
+        return Err(terminal_failure(
+            RunFailure::Provider(
+                "model returned an empty response: no answer or tool calls; please try again or select a different model".into(),
+            ),
+            text,
+            reasoning,
+            usage,
+        ));
+    }
     let model_call_id = model_call_id.ok_or_else(|| {
         failure(
             RunFailure::Protocol("provider completed without Start".into()),
@@ -459,7 +469,7 @@ mod tests {
     async fn usage_is_forwarded_before_the_provider_call_finishes() {
         let (provider_tx, provider_rx) = tokio::sync::mpsc::channel(4);
         let stream = Box::pin(ReceiverStream::new(provider_rx));
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         let cancellation = CancellationToken::new();
         let cycle_cancellation = cancellation.clone();
         let cycle = tokio::spawn(async move {
@@ -491,6 +501,13 @@ mod tests {
         assert!(matches!(event, RunEvent::Usage(value) if value == usage));
         assert!(!cycle.is_finished(), "usage must arrive before Done");
 
+        for event in [
+            ModelEvent::TextStart,
+            ModelEvent::TextDelta("answer".into()),
+            ModelEvent::TextEnd,
+        ] {
+            provider_tx.send(Ok(event)).await.unwrap();
+        }
         provider_tx
             .send(Ok(ModelEvent::Done(FinishReason::Stop)))
             .await
@@ -498,7 +515,54 @@ mod tests {
         drop(provider_tx);
         let result = cycle.await.unwrap().unwrap();
         assert_eq!(result.usage, Some(usage));
-        assert!(event_rx.try_recv().is_err(), "usage must be forwarded once");
+        while let Ok(event) = event_rx.try_recv() {
+            assert!(
+                !matches!(event, RunEvent::Usage(_)),
+                "usage must be forwarded once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_and_reasoning_only_responses_fail_without_retrying() {
+        for output in [
+            vec![],
+            vec![
+                ModelEvent::TextStart,
+                ModelEvent::TextDelta(" \n".into()),
+                ModelEvent::TextEnd,
+            ],
+            vec![
+                ModelEvent::ThinkingStart,
+                ModelEvent::ThinkingDelta("thinking".into()),
+                ModelEvent::ThinkingEnd,
+            ],
+        ] {
+            let usage = Usage {
+                input_tokens: Some(291746),
+                output_tokens: Some(0),
+                ..Default::default()
+            };
+            let mut events = vec![Ok(ModelEvent::Start {
+                model_call_id: "empty".into(),
+            })];
+            events.extend(output.into_iter().map(Ok));
+            events.push(Ok(ModelEvent::Usage(usage)));
+            events.push(Ok(ModelEvent::Done(FinishReason::Stop)));
+            let (tx, _rx) = mpsc::channel(16);
+            let result = consume_model_cycle(
+                Box::pin(tokio_stream::iter(events)),
+                &tx,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(result.failure, RunFailure::Provider(ref message) if message.contains("empty response"))
+            );
+            assert!(!result.retryable);
+            assert_eq!(result.usage, Some(usage));
+        }
     }
 
     #[test]

@@ -740,6 +740,69 @@ async fn subagent_retries_without_message_id_stay_idempotent() {
     assert_eq!(runtime_messages, 2);
 }
 
+#[tokio::test]
+async fn empty_response_and_refusal_reach_cursor_as_failed_runs_without_retries() {
+    for refusal in [false, true] {
+        let (_directory, store) = fixtures::temp_store().await;
+        let provider = fake_provider::FakeProvider::default();
+        let expected = if refusal {
+            provider.push_error(Error::Provider(
+                "OpenAI Chat 400: Kiro CONTENT_FILTERED (CYBER): Model declined this conversation."
+                    .into(),
+            ));
+            "CONTENT_FILTERED (CYBER)"
+        } else {
+            provider.push(vec![
+                ModelEvent::Start {
+                    model_call_id: "empty".into(),
+                },
+                ModelEvent::Usage(cursor_server::model::Usage {
+                    input_tokens: Some(291746),
+                    output_tokens: Some(0),
+                    ..Default::default()
+                }),
+                ModelEvent::Done(FinishReason::Stop),
+            ]);
+            "empty response"
+        };
+        let assets = PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let registry = TransportRegistry::new(
+            store.clone(),
+            Arc::new(provider.clone()),
+            PromptCompiler::new(assets),
+        );
+        let terminal = run_to_terminal(
+            &registry,
+            "failed-response",
+            None,
+            protocol_client_run("hello", "failed-user"),
+        )
+        .await;
+        let message = terminal["error"]["message"]
+            .as_str()
+            .expect("Cursor must receive a terminal error");
+        assert!(message.contains(expected), "{terminal}");
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "do not replay a rejected or empty response"
+        );
+        let (status, summary): (String, Option<String>) =
+            sqlx::query_as("SELECT status, failure_summary FROM runs WHERE cursor_request_id = ?")
+                .bind("failed-response")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "failed");
+        assert!(summary.unwrap().contains(expected));
+    }
+}
+
 async fn run_to_terminal(
     registry: &TransportRegistry,
     request_id: &str,

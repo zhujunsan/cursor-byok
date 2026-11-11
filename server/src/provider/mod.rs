@@ -91,7 +91,17 @@ fn provider_event_error(label: &str, value: &serde_json::Value) -> Option<crate:
         })
         .unwrap_or("provider returned an error event without a message");
 
-    Some(crate::Error::Provider(format!("{label} error: {message}")))
+    let status = value
+        .pointer("/error/status")
+        .or_else(|| value.pointer("/response/error/status"))
+        .or_else(|| value.pointer("/error/code"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|status| (400..600).contains(status));
+    let description = match status {
+        Some(status) => format!("{label} {status}: {message}"),
+        None => format!("{label} error: {message}"),
+    };
+    Some(crate::Error::Provider(description))
 }
 
 fn merge_extra_params(body: &mut serde_json::Value, extra: &serde_json::Value) -> Result<()> {
@@ -199,6 +209,15 @@ mod tests {
                 "response": {"error": {"message": "generation failed"}}
             }),
             "OpenAI Responses error: generation failed",
+        );
+    }
+
+    #[test]
+    fn refusal_events_preserve_status_and_reason() {
+        assert_provider_error(
+            "OpenAI Chat",
+            serde_json::json!({"error": {"type": "invalid_request_error", "code": "content_filter", "status": 400, "message": "Kiro CONTENT_FILTERED (CYBER): Model declined this conversation."}}),
+            "OpenAI Chat 400: Kiro CONTENT_FILTERED (CYBER): Model declined this conversation.",
         );
     }
 
