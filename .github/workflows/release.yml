@@ -94,7 +94,7 @@ jobs:
             args: "--bundles nsis"
             target: ""
           - platform: macos-aarch64
-            os: macos-15
+            os: macos-26
             args: "--target aarch64-apple-darwin"
             target: aarch64-apple-darwin
 

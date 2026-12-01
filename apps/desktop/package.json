@@ -1,6 +1,6 @@
 {
   "name": "cursor-byok-desktop",
-  "version": "1.0.1-san.8",
+  "version": "1.0.1-san.9",
   "description": "Cursor BYOK desktop management application",
   "type": "module",
   "scripts": {
