@@ -259,7 +259,7 @@ mod tests {
         buffer.extend_from_slice(&[b'b', 0, 0, 0, 0, 1]);
         let first = next_frame(&mut buffer).unwrap().unwrap();
         assert_eq!(&first[..], &[0, 0, 0, 0, 2, b'a', b'b']);
-        buffer.extend_from_slice(&[b'c']);
+        buffer.extend_from_slice(b"c");
         let second = next_frame(&mut buffer).unwrap().unwrap();
         assert_eq!(&second[..], &[0, 0, 0, 0, 1, b'c']);
         assert!(buffer.is_empty());
