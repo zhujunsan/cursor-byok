@@ -67,6 +67,9 @@ struct AvailableModel {
     legacy_slugs: Vec<String>,
     #[prost(int32, optional, tag = "38")]
     named_model_section_index: Option<i32>,
+    /// Grok Build's default picker only lists models with this flag set.
+    #[prost(bool, optional, tag = "40")]
+    visible_in_routed_model_view: Option<bool>,
     #[prost(string, optional, tag = "41")]
     vendor_name: Option<String>,
     #[prost(message, optional, tag = "42")]
@@ -486,6 +489,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         variants,
         legacy_slugs,
         named_model_section_index: Some(1),
+        visible_in_routed_model_view: Some(true),
         vendor_name: Some("cursor".into()),
         vendor: Some(AvailableModelVendor {
             id: 6,
@@ -723,6 +727,7 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
         variants,
         legacy_slugs,
         named_model_section_index: Some(1),
+        visible_in_routed_model_view: Some(true),
         vendor_name: Some(model.provider_type.clone()),
         vendor: Some(AvailableModelVendor {
             id: 6,
@@ -807,6 +812,10 @@ mod tests {
         let details = usable_model(&model());
         assert_eq!(details.model_id, "local-model-hash");
         assert_eq!(details.display_name, "Local Model");
+        assert_eq!(
+            available_model(&model()).visible_in_routed_model_view,
+            Some(true)
+        );
         let agent::model_details::Credentials::ApiKeyCredentials(credentials) =
             details.credentials.expect("API credentials")
         else {

@@ -117,18 +117,30 @@ impl CursorHarness {
         settings::clear_stale_managed_settings()
     }
 
+    /// Re-applies a persisted takeover after process start.
+    ///
+    /// Silent autostart never opens the window that polls `status`, so this
+    /// must run as soon as the management server is listening. Otherwise
+    /// startup clears the loopback proxy and Grok Build keeps talking to the
+    /// official API.
+    pub async fn restore_persisted(&self) -> Result<()> {
+        if self.inner.store.cursor_takeover_enabled().await?
+            && matches!(self.inner.ca.state()?, CaState::Ready)
+            && self.inner.backend_addr.read().is_some()
+        {
+            tracing::info!("restoring persisted Cursor takeover");
+            // Restoring a persisted takeover must never touch a running Cursor.
+            self.enable(CursorRestart::Keep).await?;
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> Result<CursorHarnessStatus> {
         let models = self.inner.store.models().await?;
         let configured_models = models.len();
         let enabled_models = configured_models;
         let ca = self.inner.ca.state()?;
-        if self.inner.store.cursor_takeover_enabled().await?
-            && matches!(ca, CaState::Ready)
-            && self.inner.backend_addr.read().is_some()
-        {
-            // Restoring a persisted takeover must never touch a running Cursor.
-            self.enable(CursorRestart::Keep).await?;
-        }
+        self.restore_persisted().await?;
         let proxy = self.inner.proxy.lock().await;
         let proxy_url = proxy.url();
         let settings_applied = proxy_url

@@ -157,7 +157,8 @@ pub fn is_cursor_host(host: &str) -> bool {
 fn is_local_path(path: &str) -> bool {
     matches!(
         path,
-        "/agent.v1.AgentService/RunSSE"
+        "/agent.v1.AgentService/Run"
+            | "/agent.v1.AgentService/RunSSE"
             | "/aiserver.v1.BidiService/BidiAppend"
             | "/aiserver.v1.AiService/AvailableDocs"
             | "/aiserver.v1.DashboardService/GetEffectiveUserPlugins"
@@ -202,6 +203,7 @@ mod tests {
     #[test]
     fn cursor_cli_transport_and_model_metadata_routes_stay_local() {
         for path in [
+            "/agent.v1.AgentService/Run",
             "/aiserver.v1.AiService/GetServerConfig",
             "/aiserver.v1.ServerConfigService/GetServerConfig",
             "/agent.v1.AgentService/GetDefaultModelForCli",

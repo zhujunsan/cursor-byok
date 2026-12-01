@@ -12,7 +12,7 @@ use crate::{
     api::cursor::{
         bidi,
         proxy::{self, CursorProxy},
-        run_sse,
+        run_bidi, run_sse,
     },
     cursor::{
         protocol::{
@@ -46,6 +46,7 @@ fn router_with_proxy(
     let free_entitlements = FreeEntitlementCache::default();
     Router::new()
         .route("/__byok-api__/healthz", get(health))
+        .route("/agent.v1.AgentService/Run", post(run_handler))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
         .route(
@@ -186,6 +187,14 @@ async fn is_connected() -> Result<Response<Body>> {
         HeaderValue::from_static("application/proto"),
     );
     Ok(response)
+}
+
+async fn run_handler(
+    State(registry): State<TransportRegistry>,
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    run_bidi::handle(registry, proxy, request).await
 }
 
 async fn run_sse_handler(
