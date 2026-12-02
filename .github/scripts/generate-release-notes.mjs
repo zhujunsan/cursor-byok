@@ -48,10 +48,16 @@ function releaseNotes(version, from) {
       const [subject, ...rest] = entry.split("\n");
       const title = titleOf(subject);
       const body = rest.join("\n").trim();
-      return [title, body].filter(Boolean).join("\n\n");
+      if (!title && !body) return "";
+      if (!body) return `- ${title}`;
+      const indented = body
+        .split("\n")
+        .map((line) => (line ? `  ${line}` : ""))
+        .join("\n");
+      return `- ${title}\n\n${indented}`;
     })
     .filter(Boolean);
-  return blocks.join("\n\n") || `Cursor BYOK v${version.replace(/^v/, "")}`;
+  return blocks.join("\n") || `Cursor BYOK v${version.replace(/^v/, "")}`;
 }
 
 const options = readOptions(process.argv.slice(2));
