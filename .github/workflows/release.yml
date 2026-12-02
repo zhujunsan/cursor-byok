@@ -19,6 +19,7 @@ jobs:
     outputs:
       should_publish: ${{ steps.release.outputs.should_publish }}
       version: ${{ steps.version.outputs.version }}
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,6 +62,29 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Write release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          previous=$(
+            gh release list --limit 30 --json tagName,isDraft \
+              | jq -r --arg current "v${version}" 'first(.[] | select(.isDraft == false and .tagName != $current) | .tagName) // ""'
+          )
+          args=(--version "${version}")
+          if [[ -n "${previous}" ]]; then
+            args+=(--from "${previous}")
+          fi
+          notes=$(node .github/scripts/generate-release-notes.mjs "${args[@]}")
+          delimiter="notes_$(openssl rand -hex 12)"
+          {
+            echo "notes<<${delimiter}"
+            echo "${notes}"
+            echo "${delimiter}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Check whether this version is already published
         id: release
@@ -139,7 +163,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: Cursor BYOK v__VERSION__
-          releaseBody: ${{ contains(needs.prepare.outputs.version, '-') && 'Beta release. Download the installer for your platform from the assets below.' || 'Download the installer for your platform from the assets below.' }}
+          releaseBody: ${{ needs.prepare.outputs.notes }}
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true
@@ -272,4 +296,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: gh release edit "v${VERSION}" --draft=false --latest
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          printf '%s\n' "${NOTES}" > release-notes.txt
+          gh release edit "v${VERSION}" --draft=false --latest --notes-file release-notes.txt
