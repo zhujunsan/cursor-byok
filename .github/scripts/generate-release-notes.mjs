@@ -33,10 +33,10 @@ function previousTag(version) {
 }
 
 const sections = [
-  ["feature", "新功能"],
-  ["change", "变更"],
-  ["fix", "修复"],
-  ["note", "注意"],
+  ["feature", "### ✨ 新增"],
+  ["change", "### 🔧 调整"],
+  ["fix", "### 🐛 修复"],
+  ["note", "### 📌 升级时注意"],
 ];
 
 const prefixes = [
@@ -83,7 +83,7 @@ function releaseNotes(version, from) {
   const notes = sections
     .map(([id, heading]) => {
       const entries = grouped.get(id);
-      return entries.length ? `## ${heading}\n\n${entries.join("\n")}` : "";
+      return entries.length ? `${heading}\n\n${entries.join("\n")}` : "";
     })
     .filter(Boolean)
     .join("\n\n");
