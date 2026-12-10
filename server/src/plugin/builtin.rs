@@ -40,11 +40,18 @@ const KIRO_GATEWAY: &[(&str, &str)] = bundled!(
     "assets/kiro.svg",
 );
 
+const QODER_AUTH: &[(&str, &str)] = bundled!(
+    "qoder-auth": "plugin.json", "main.ts", "provider.ts", "models.ts", "oauth.ts",
+    "resources.ts", "account.ts", "shared.ts", "endpoint.ts", "protocol.ts", "chat.ts",
+    "assets/qoder.svg", "QOXY-LICENSE",
+);
+
 const PLUGINS: &[(&str, &[(&str, &str)])] = &[
     ("codex-auth", CODEX_AUTH),
     ("grok-auth", GROK_AUTH),
     ("antigravity-auth", ANTIGRAVITY_AUTH),
     ("kiro-gateway", KIRO_GATEWAY),
+    ("qoder-auth", QODER_AUTH),
 ];
 
 /// 把内置插件预装到 installed 目录。manifest 的 version 是缓存键:
@@ -150,6 +157,8 @@ mod tests {
             .join("antigravity-auth/assets/antigravity.svg")
             .is_file());
         assert!(root.path().join("kiro-gateway/config.ts").is_file());
+        assert!(root.path().join("qoder-auth/protocol.ts").is_file());
+        assert!(root.path().join("qoder-auth/QOXY-LICENSE").is_file());
 
         // 版本一致:本地改动与额外文件保持原样,不发生任何写盘。
         std::fs::write(plugin.join("main.ts"), "edited").unwrap();
