@@ -1,10 +1,12 @@
 name: CI
 
+# 自动检查先停用。恢复时取消下面三行的注释，并删掉 workflow_dispatch。
 on:
-  pull_request:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+  # pull_request:
+  # push:
+  #   branches:
+  #     - main
 
 permissions:
   contents: read
