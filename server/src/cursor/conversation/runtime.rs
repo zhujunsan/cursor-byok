@@ -655,6 +655,15 @@ fn spawn_run_request(
                 if generation.superseded.is_cancelled() {
                     return;
                 }
+                if matches!(error, crate::Error::Cancelled) {
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish: RunFinish::Transport(TransportFinish::Cancelled),
+                        })
+                        .await;
+                    return;
+                }
                 tracing::error!(
                     request_id = handle.request_id(),
                     %error,
@@ -793,7 +802,8 @@ fn spawn_run_request(
         let finish = match output.run().await {
             Ok(finish) => finish,
             Err(error) => {
-                if generation.superseded.is_cancelled() {
+                if generation.superseded.is_cancelled() || matches!(error, crate::Error::Cancelled)
+                {
                     RunFinish::Transport(TransportFinish::Cancelled)
                 } else {
                     tracing::error!(

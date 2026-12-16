@@ -115,6 +115,8 @@ impl ConversationOutput {
         if let Err(error) = &result {
             if !self.superseded.is_cancelled() {
                 self.abort_execs().await;
+            }
+            if !self.superseded.is_cancelled() && !matches!(error, Error::Cancelled) {
                 let (category, summary) = match error {
                     Error::Provider(_) | Error::Http(_) => ("provider", error.to_string()),
                     Error::Store(_) | Error::Database(_) | Error::Migration(_) => {
@@ -197,6 +199,11 @@ impl ConversationOutput {
                 }
             };
             match input {
+                Input::CheckpointFailure(Some(Error::Cancelled)) => {
+                    worker.abort();
+                    self.abort_execs().await;
+                    return Ok(RunFinish::Transport(TransportFinish::Cancelled));
+                }
                 Input::CheckpointFailure(Some(error)) => return Err(error),
                 Input::CheckpointFailure(None) => {
                     checkpoint_worker_open = false;

@@ -3,7 +3,7 @@
   "id": "dev.cursorbyok.examples.qoder-auth",
   "name": "Qoder",
   "version": "0.1.0",
-  "author": "@leookun",
+  "author": "@zhujunsan",
   "minAppVersion": "0.1.0",
   "icon": "assets/qoder.svg",
   "entry": "main.ts",

@@ -109,6 +109,7 @@ impl BlobSynchronizer {
                 result: sender,
             },
         );
+        let cancellation = self.inner.handle.disconnect_token();
         if let Err(error) = self.inner.handle.emit(&pb::AgentServerMessage {
             ttft_breakdown: None,
             message: Some(pb::agent_server_message::Message::KvServerMessage(
@@ -125,13 +126,23 @@ impl BlobSynchronizer {
             )),
         }) {
             self.inner.set_requests.lock().await.remove(&id);
-            return Err(error);
+            return Err(if cancellation.is_cancelled() {
+                Error::Cancelled
+            } else {
+                error
+            });
         }
-        let cancellation = self.inner.handle.disconnect_token();
         let result = tokio::select! {
-            result = receiver => result.map_err(|_| Error::Protocol("KV SET response channel closed".into()))?,
+            result = receiver => match result {
+                Ok(value) => value,
+                Err(_) => Err(Error::Protocol("KV SET response channel closed".into())),
+            },
             _ = cancellation.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(SET_TIMEOUT) => Err(Error::Protocol(format!("KV SET timed out: {}", blob_id.to_base64()))),
+        };
+        let result = match result {
+            Err(_) if cancellation.is_cancelled() => Err(Error::Cancelled),
+            other => other,
         };
         if result.is_err() {
             self.inner.set_requests.lock().await.remove(&id);
@@ -164,7 +175,8 @@ impl BlobSynchronizer {
                 result: sender,
             },
         );
-        self.inner.handle.emit(&pb::AgentServerMessage {
+        let cancellation = self.inner.handle.disconnect_token();
+        if let Err(error) = self.inner.handle.emit(&pb::AgentServerMessage {
             ttft_breakdown: None,
             message: Some(pb::agent_server_message::Message::KvServerMessage(
                 pb::KvServerMessage {
@@ -177,12 +189,25 @@ impl BlobSynchronizer {
                     )),
                 },
             )),
-        })?;
-        let cancellation = self.inner.handle.disconnect_token();
+        }) {
+            self.inner.get_requests.lock().await.remove(&id);
+            return Err(if cancellation.is_cancelled() {
+                Error::Cancelled
+            } else {
+                error
+            });
+        }
         let result = tokio::select! {
-            result = receiver => result.map_err(|_| Error::Protocol("KV GET response channel closed".into()))?,
+            result = receiver => match result {
+                Ok(value) => value,
+                Err(_) => Err(Error::Protocol("KV GET response channel closed".into())),
+            },
             _ = cancellation.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(GET_TIMEOUT) => Err(Error::Protocol(format!("KV GET timed out: {}", blob_id.to_base64()))),
+        };
+        let result = match result {
+            Err(_) if cancellation.is_cancelled() => Err(Error::Cancelled),
+            other => other,
         };
         if result.is_err() {
             self.inner.get_requests.lock().await.remove(&id);
@@ -247,18 +272,19 @@ impl BlobSynchronizer {
             Some(pb::kv_client_message::Message::SetBlobResult(result)) => {
                 if let Some(pending) = self.inner.set_requests.lock().await.remove(&message.id) {
                     if let Some(error) = result.error {
-                        tracing::error!(
-                            request_id = self.request_id(),
-                            kv_id = message.id,
-                            blob_id = pending.blob_id.to_base64(),
-                            error = error.message,
-                            "Cursor rejected Blob SET"
-                        );
-                        let _ = pending.result.send(Err(Error::Protocol(format!(
-                            "KV SET {}: {}",
-                            pending.blob_id.to_base64(),
-                            error.message
-                        ))));
+                        let failure = Error::cursor(error.message.clone(), |text| {
+                            format!("KV SET {}: {text}", pending.blob_id.to_base64())
+                        });
+                        if !matches!(failure, Error::Cancelled) {
+                            tracing::error!(
+                                request_id = self.request_id(),
+                                kv_id = message.id,
+                                blob_id = pending.blob_id.to_base64(),
+                                error = error.message,
+                                "Cursor rejected Blob SET"
+                            );
+                        }
+                        let _ = pending.result.send(Err(failure));
                     } else {
                         tracing::debug!(
                             request_id = self.request_id(),
@@ -281,7 +307,9 @@ impl BlobSynchronizer {
             Some(pb::kv_client_message::Message::GetBlobResult(result)) => {
                 if let Some(pending) = self.inner.get_requests.lock().await.remove(&message.id) {
                     let value = if let Some(error) = result.error {
-                        Err(Error::Protocol(format!("KV GET: {}", error.message)))
+                        Err(Error::cursor(error.message, |message| {
+                            format!("KV GET: {message}")
+                        }))
                     } else if let Some(data) = result.blob_data {
                         let actual = BlobId::digest(&data);
                         if actual != pending.blob_id {
@@ -314,7 +342,16 @@ impl BlobSynchronizer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::{
+        cursor::{
+            services::observability::CursorTraceService,
+            transport::{OutputHub, TransportHandle},
+        },
+        store::Store,
+    };
 
     #[test]
     fn set_timeout_allows_slow_cursor_acknowledgements() {
@@ -324,5 +361,79 @@ mod tests {
     #[test]
     fn get_timeout_allows_slow_cursor_responses() {
         assert_eq!(GET_TIMEOUT, Duration::from_secs(10 * 60));
+    }
+
+    #[tokio::test]
+    async fn cursor_cancellation_is_not_a_kv_protocol_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let trace = CursorTraceService::new(store.clone()).recorder("request");
+        let (commands, _receiver) = tokio::sync::mpsc::channel(4);
+        let handle = TransportHandle::new(
+            "request".into(),
+            commands,
+            Arc::new(OutputHub::default()),
+            trace,
+        );
+        let sync = BlobSynchronizer::new("request".into(), store, handle.clone());
+        let mut frames = handle.subscribe();
+        let blob_id = BlobId::digest(b"missing");
+        let pending = {
+            let sync = sync.clone();
+            let blob_id = blob_id.clone();
+            tokio::spawn(async move { sync.get(&blob_id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), frames.recv())
+            .await
+            .expect("KV GET request")
+            .expect("KV GET frame");
+
+        sync.handle_client(pb::KvClientMessage {
+            id: 1,
+            message: Some(pb::kv_client_message::Message::GetBlobResult(
+                pb::GetBlobResult {
+                    blob_data: None,
+                    error: Some(pb::Error {
+                        message: "Canceled".into(),
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+
+        let pending = {
+            let sync = sync.clone();
+            tokio::spawn(async move { sync.get(&blob_id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), frames.recv())
+            .await
+            .expect("second KV GET request")
+            .expect("second KV GET frame");
+        sync.handle_client(pb::KvClientMessage {
+            id: 2,
+            message: Some(pb::kv_client_message::Message::GetBlobResult(
+                pb::GetBlobResult {
+                    blob_data: None,
+                    error: Some(pb::Error {
+                        message: "write failed: Canceled".into(),
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Protocol(message) if message == "KV GET: write failed: Canceled"
+        ));
     }
 }

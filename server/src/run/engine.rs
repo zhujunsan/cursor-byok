@@ -11,6 +11,7 @@ use crate::{
     },
     provider::Provider,
     store::{ContextUsageAnchor, RunStatus, Store},
+    Error,
 };
 
 use super::{
@@ -1043,7 +1044,9 @@ pub(super) async fn wait_for_state_ready(
     };
     match result {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) if error == Error::Cancelled.to_string() => Err(RunOutcome::Cancelled),
         Ok(Err(error)) => Err(RunOutcome::Failed(RunFailure::Client(error))),
+        Err(_) if cancellation.is_cancelled() => Err(RunOutcome::Cancelled),
         Err(_) => Err(client_failure()),
     }
 }
@@ -1062,5 +1065,40 @@ fn failure_message(failure: &RunFailure) -> String {
         | RunFailure::Provider(message)
         | RunFailure::Store(message)
         | RunFailure::Client(message) => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{wait_for_state_ready, RunFailure, RunOutcome};
+    use crate::Error;
+
+    #[tokio::test]
+    async fn cancelled_commit_barrier_is_not_a_client_failure() {
+        let (sender, ready) = oneshot::channel();
+        sender.send(Err(Error::Cancelled.to_string())).unwrap();
+        assert!(matches!(
+            wait_for_state_ready(ready, &CancellationToken::new()).await,
+            Err(RunOutcome::Cancelled)
+        ));
+
+        let (sender, ready) = oneshot::channel();
+        drop(sender);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        assert!(matches!(
+            wait_for_state_ready(ready, &cancellation).await,
+            Err(RunOutcome::Cancelled)
+        ));
+
+        let (sender, ready) = oneshot::channel();
+        sender.send(Err("write failed".into())).unwrap();
+        assert!(matches!(
+            wait_for_state_ready(ready, &CancellationToken::new()).await,
+            Err(RunOutcome::Failed(RunFailure::Client(message))) if message == "write failed"
+        ));
     }
 }

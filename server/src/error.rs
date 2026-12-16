@@ -41,6 +41,24 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+impl Error {
+    /// Cursor reports a user cancellation as the entire KV or context error
+    /// text. A message that only mentions the word is a real failure.
+    pub(crate) fn is_cursor_cancellation(message: &str) -> bool {
+        let message = message.trim();
+        message.eq_ignore_ascii_case("canceled") || message.eq_ignore_ascii_case("cancelled")
+    }
+
+    pub(crate) fn cursor(message: impl Into<String>, wrap: impl FnOnce(String) -> String) -> Self {
+        let message = message.into();
+        if Self::is_cursor_cancellation(&message) {
+            Self::Cancelled
+        } else {
+            Self::Protocol(wrap(message))
+        }
+    }
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match self {
@@ -71,5 +89,32 @@ impl IntoResponse for Error {
             Json(serde_json::json!({ "code": code, "message": self.to_string() })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn cursor_error_classifies_only_pure_cancellations() {
+        assert!(matches!(
+            Error::cursor("Canceled", |message| message),
+            Error::Cancelled
+        ));
+        assert!(matches!(
+            Error::cursor(" cancelled ", |message| message),
+            Error::Cancelled
+        ));
+        assert!(matches!(
+            Error::cursor("write failed: Canceled", |message| format!(
+                "KV SET: {message}"
+            )),
+            Error::Protocol(message) if message == "KV SET: write failed: Canceled"
+        ));
+        assert!(matches!(
+            Error::cursor("timeout", |message| message),
+            Error::Protocol(message) if message == "timeout"
+        ));
     }
 }

@@ -120,10 +120,13 @@ impl CheckpointWorker {
                 };
 
                 if let Err(error) = result {
+                    let cancelled = matches!(error, Error::Cancelled);
                     if let Some(ready) = ready {
                         let _ = ready.send(Err(error.to_string()));
                     }
-                    tracing::error!(%error, "failed to build or publish Cursor checkpoint");
+                    if !cancelled {
+                        tracing::error!(%error, "failed to build or publish Cursor checkpoint");
+                    }
                     let _ = failures.send(error).await;
                     break;
                 }
