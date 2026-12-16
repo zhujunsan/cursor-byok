@@ -524,36 +524,301 @@ fn normalize_mcp_parameters(tool_name: &str, mut parameters: Value) -> Result<Va
     let schema = parameters
         .as_object_mut()
         .ok_or_else(|| invalid_mcp_parameters(tool_name))?;
-    match schema.get("type") {
-        Some(Value::String(schema_type)) if schema_type == "object" => return Ok(parameters),
-        Some(_) => return Err(invalid_mcp_parameters(tool_name)),
+    // Bedrock rejects a tool schema whose root is `allOf` / `anyOf` / `oneOf`,
+    // including an object that also declares `type`. Fold those alternatives
+    // into one object. Composition nested on a property is left alone.
+    flatten_root_combinators(schema);
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => Ok(parameters),
+        _ => Err(invalid_mcp_parameters(tool_name)),
+    }
+}
+
+fn flatten_root_combinators(schema: &mut serde_json::Map<String, Value>) {
+    for _ in 0..8 {
+        let Some(keyword) = ["allOf", "anyOf", "oneOf"]
+            .into_iter()
+            .find(|keyword| schema.contains_key(*keyword))
+        else {
+            return;
+        };
+        let Some(branches) = schema.remove(keyword).and_then(|value| match value {
+            Value::Array(branches) => Some(branches),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if branches.is_empty() {
+            continue;
+        }
+        if !branches.iter().all(is_object_schema_branch) {
+            if schema.get("type").and_then(Value::as_str) == Some("object")
+                || schema.contains_key("properties")
+            {
+                append_schema_note(
+                    schema,
+                    "Additional root schema alternatives were omitted so the tool accepts a single object.",
+                );
+                if schema.get("type").is_none() {
+                    schema.insert("type".into(), Value::String("object".into()));
+                }
+                continue;
+            }
+            schema.insert(keyword.to_string(), Value::Array(branches));
+            return;
+        }
+        let branches = branches
+            .into_iter()
+            .map(|mut branch| {
+                if let Some(object) = branch.as_object_mut() {
+                    flatten_root_combinators(object);
+                }
+                branch
+            })
+            .collect::<Vec<_>>();
+        fold_object_branches(schema, keyword, &branches);
+    }
+}
+
+fn is_object_schema_branch(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.contains_key("$ref") {
+        return false;
+    }
+    match object.get("type") {
+        Some(Value::String(kind)) => return kind == "object",
+        Some(Value::Array(kinds)) => {
+            return !kinds.is_empty() && kinds.iter().all(|kind| kind.as_str() == Some("object"));
+        }
+        Some(_) => return false,
         None => {}
     }
-    let object_only_union = ["anyOf", "oneOf"].into_iter().any(|keyword| {
-        schema
+    if let Some(keyword) = ["allOf", "anyOf", "oneOf"]
+        .into_iter()
+        .find(|keyword| object.contains_key(*keyword))
+    {
+        return object
             .get(keyword)
             .and_then(Value::as_array)
-            .is_some_and(|branches| {
-                !branches.is_empty()
-                    && branches.iter().all(|branch| {
-                        branch
-                            .as_object()
-                            .and_then(|branch| branch.get("type"))
-                            .and_then(Value::as_str)
-                            == Some("object")
-                    })
-            })
-    });
-    if !object_only_union {
-        return Err(invalid_mcp_parameters(tool_name));
+            .is_some_and(|branches| branches.iter().all(is_object_schema_branch));
     }
-    // OpenAI-compatible function schemas (and the corresponding schema
-    // validators used by other providers) require the root schema to declare
-    // an object type. Cursor's app-control MCP sometimes sends an object-only
-    // `anyOf`/`oneOf` schema without that root annotation. Preserve the union
-    // while adding the annotation to the model-facing copy.
-    schema.insert("type".into(), Value::String("object".into()));
-    Ok(parameters)
+    true
+}
+
+fn fold_object_branches(
+    schema: &mut serde_json::Map<String, Value>,
+    keyword: &str,
+    branches: &[Value],
+) {
+    let mut selectors = Vec::new();
+    let mut required_sets = Vec::new();
+    let mut every_branch_has_required = true;
+    let mut branch_descriptions = Vec::new();
+    for branch in branches {
+        let Some(object) = branch.as_object() else {
+            continue;
+        };
+        if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+            merge_properties(schema, properties);
+        }
+        if let Some(description) = object
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+        {
+            branch_descriptions.push(description.to_string());
+        }
+        match required_names(object) {
+            Some(required) => {
+                required_sets.push(required.clone());
+                selectors.push(required);
+            }
+            None => {
+                every_branch_has_required = false;
+                selectors.push(property_names(object));
+            }
+        }
+    }
+    if schema.get("type").is_none() {
+        schema.insert("type".into(), Value::String("object".into()));
+    }
+    if keyword == "allOf" {
+        for required in &required_sets {
+            extend_required(schema, required);
+        }
+    } else if every_branch_has_required && !required_sets.is_empty() {
+        let shared = shared_names(&required_sets);
+        extend_required(schema, &shared);
+        for selector in &mut selectors {
+            selector.retain(|name| !shared.iter().any(|kept| kept == name));
+        }
+        if branches.len() > 1 {
+            if let Some(note) = alternative_note(&selectors) {
+                append_schema_note(schema, &note);
+            }
+        }
+    } else if branches.len() > 1 {
+        if let Some(note) = alternative_note(&selectors) {
+            append_schema_note(schema, &note);
+        }
+    }
+    for description in branch_descriptions {
+        append_schema_note(schema, &description);
+    }
+}
+
+fn merge_properties(
+    schema: &mut serde_json::Map<String, Value>,
+    incoming: &serde_json::Map<String, Value>,
+) {
+    let properties = schema
+        .entry("properties")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(properties) = properties.as_object_mut() else {
+        return;
+    };
+    for (name, incoming) in incoming {
+        match properties.get(name) {
+            None => {
+                properties.insert(name.clone(), incoming.clone());
+            }
+            Some(existing) if existing == incoming => {}
+            Some(existing) => {
+                let merged = union_property_schema(existing, incoming);
+                properties.insert(name.clone(), merged);
+            }
+        }
+    }
+}
+
+fn union_property_schema(left: &Value, right: &Value) -> Value {
+    let mut alternatives = Vec::new();
+    push_property_alternative(&mut alternatives, left);
+    push_property_alternative(&mut alternatives, right);
+    let mut unique = Vec::new();
+    for alternative in alternatives {
+        if !unique.contains(&alternative) {
+            unique.push(alternative);
+        }
+    }
+    if unique.len() == 1 {
+        return unique.remove(0);
+    }
+    let mut object = serde_json::Map::new();
+    object.insert("anyOf".into(), Value::Array(unique));
+    Value::Object(object)
+}
+
+fn push_property_alternative(output: &mut Vec<Value>, schema: &Value) {
+    if let Some(object) = schema.as_object() {
+        if object.len() == 1 {
+            if let Some(items) = object.get("anyOf").and_then(Value::as_array) {
+                for item in items {
+                    push_property_alternative(output, item);
+                }
+                return;
+            }
+        }
+    }
+    output.push(schema.clone());
+}
+
+fn required_names(object: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    Some(
+        object
+            .get("required")?
+            .as_array()?
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+fn property_names(object: &serde_json::Map<String, Value>) -> Vec<String> {
+    object
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn shared_names(sets: &[Vec<String>]) -> Vec<String> {
+    let Some(first) = sets.first() else {
+        return Vec::new();
+    };
+    first
+        .iter()
+        .filter(|name| {
+            sets.iter()
+                .all(|set| set.iter().any(|other| other == *name))
+        })
+        .cloned()
+        .collect()
+}
+
+fn extend_required(schema: &mut serde_json::Map<String, Value>, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let required = schema
+        .entry("required")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(required) = required.as_array_mut() else {
+        return;
+    };
+    for name in names {
+        if !required.iter().any(|item| item.as_str() == Some(name)) {
+            required.push(Value::String(name.clone()));
+        }
+    }
+}
+
+fn alternative_note(selectors: &[Vec<String>]) -> Option<String> {
+    let rendered = selectors
+        .iter()
+        .filter(|names| !names.is_empty())
+        .map(|names| {
+            if names.len() == 1 {
+                names[0].clone()
+            } else {
+                format!("({})", names.join(", "))
+            }
+        })
+        .collect::<Vec<_>>();
+    if rendered.len() < 2 || rendered.iter().all(|item| item == &rendered[0]) {
+        return None;
+    }
+    Some(format!(
+        "Provide exactly one of: {}.",
+        english_or(&rendered)
+    ))
+}
+
+fn english_or(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} or {second}"),
+        _ => {
+            let (last, rest) = items.split_last().expect("list has at least three items");
+            format!("{}, or {last}", rest.join(", "))
+        }
+    }
+}
+
+fn append_schema_note(schema: &mut serde_json::Map<String, Value>, note: &str) {
+    match schema.get("description").and_then(Value::as_str) {
+        Some(existing) if existing.contains(note) => {}
+        Some(existing) if !existing.is_empty() => {
+            let combined = format!("{existing}\n{note}");
+            schema.insert("description".into(), Value::String(combined));
+        }
+        _ => {
+            schema.insert("description".into(), Value::String(note.to_string()));
+        }
+    }
 }
 
 fn invalid_mcp_parameters(tool_name: &str) -> Error {
@@ -595,6 +860,7 @@ fn xml(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn rule(content: &str) -> pb::CursorRule {
         pb::CursorRule {
@@ -634,5 +900,211 @@ mod tests {
         let mut context = pb::RequestContext::default();
         merge_local_rules(&mut context, &directory.path().join("nested/rules"));
         assert!(context.non_file_rules.is_empty());
+    }
+
+    #[test]
+    fn root_one_of_required_groups_become_a_flat_object() {
+        let normalized = normalize_mcp_parameters(
+            "cursor-computer-use-computer_resolve_app",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pid": {"type": "integer", "minimum": 1},
+                    "bundle_id": {"type": "string", "description": "Bundle identifier."},
+                    "app_path": {"type": "string"},
+                    "app_name": {"type": "string"}
+                },
+                "oneOf": [
+                    {"required": ["pid"]},
+                    {"required": ["bundle_id"]},
+                    {"required": ["app_path"]},
+                    {"required": ["app_name"]}
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalized,
+            json!({
+                "type": "object",
+                "description": "Provide exactly one of: pid, bundle_id, app_path, or app_name.",
+                "properties": {
+                    "pid": {"type": "integer", "minimum": 1},
+                    "bundle_id": {"type": "string", "description": "Bundle identifier."},
+                    "app_path": {"type": "string"},
+                    "app_name": {"type": "string"}
+                }
+            })
+        );
+        assert!(normalized.get("oneOf").is_none());
+        assert!(normalized.get("anyOf").is_none());
+        assert!(normalized.get("allOf").is_none());
+    }
+
+    #[test]
+    fn object_union_without_root_type_flattens() {
+        let normalized = normalize_mcp_parameters(
+            "app",
+            json!({
+                "anyOf": [
+                    {"type": "object", "properties": {"pid": {"type": "integer"}}, "required": ["pid"]},
+                    {"type": "object", "properties": {"bundle_id": {"type": "string"}}, "required": ["bundle_id"]}
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(normalized["type"], json!("object"));
+        assert!(normalized.get("anyOf").is_none());
+        assert!(normalized.get("required").is_none());
+        assert_eq!(normalized["properties"]["pid"]["type"], json!("integer"));
+        assert_eq!(
+            normalized["properties"]["bundle_id"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            normalized["description"],
+            json!("Provide exactly one of: pid or bundle_id.")
+        );
+    }
+
+    #[test]
+    fn root_all_of_merges_object_branches() {
+        let normalized = normalize_mcp_parameters(
+            "tool",
+            json!({
+                "allOf": [
+                    {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+                    {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": ["limit"]}
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalized,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path", "limit"]
+            })
+        );
+    }
+
+    #[test]
+    fn shared_required_fields_stay_required() {
+        let normalized = normalize_mcp_parameters(
+            "tool",
+            json!({
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string"},
+                            "pid": {"type": "integer"}
+                        },
+                        "required": ["target", "pid"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string"},
+                            "name": {"type": "string"}
+                        },
+                        "required": ["target", "name"]
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(normalized["required"], json!(["target"]));
+        assert_eq!(
+            normalized["description"],
+            json!("Provide exactly one of: pid or name.")
+        );
+        assert!(normalized.get("oneOf").is_none());
+    }
+
+    #[test]
+    fn conflicting_property_schemas_move_any_of_onto_the_property() {
+        let normalized = normalize_mcp_parameters(
+            "tool",
+            json!({
+                "type": "object",
+                "oneOf": [
+                    {"type": "object", "properties": {"value": {"type": "string"}}},
+                    {"type": "object", "properties": {"value": {"type": "integer"}}}
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalized,
+            json!({
+                "type": "object",
+                "properties": {
+                    "value": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn property_level_one_of_stays_in_place() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "oneOf": [
+                        {"type": "object", "properties": {"scope": {"const": "screen"}}, "required": ["scope"]},
+                        {"type": "object", "properties": {"scope": {"const": "app"}}, "required": ["scope"]}
+                    ]
+                }
+            },
+            "required": ["target"]
+        });
+        let normalized = normalize_mcp_parameters("computer_click", input.clone()).unwrap();
+        assert_eq!(normalized, input);
+    }
+
+    #[test]
+    fn existing_description_keeps_the_alternative_note() {
+        let normalized = normalize_mcp_parameters(
+            "tool",
+            json!({
+                "type": "object",
+                "description": "Resolve an app.",
+                "properties": {
+                    "pid": {"type": "integer"},
+                    "name": {"type": "string"}
+                },
+                "oneOf": [
+                    {"required": ["pid"]},
+                    {"required": ["name"]}
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalized["description"],
+            json!("Resolve an app.\nProvide exactly one of: pid or name.")
+        );
+    }
+
+    #[test]
+    fn non_object_schema_is_rejected() {
+        assert!(normalize_mcp_parameters("tool", json!({"type": "string"})).is_err());
+        assert!(normalize_mcp_parameters(
+            "tool",
+            json!({"oneOf": [{"type": "string"}, {"type": "number"}]})
+        )
+        .is_err());
     }
 }
